@@ -150,6 +150,8 @@ export function slpIndex(ep) { return permToIndex([ep[8] - 8, ep[9] - 8, ep[10] 
 // ---------------------------------------------------------------- tables
 export let twistMove, flipMove, sliceMove, cpMove, epMove, slpMove;
 export let twistD, flipD, sliceD, cpD, epD, slpD;
+export let sliceTwistD, sliceFlipD;
+export let cpSlpD, epSlpD;
 
 export function buildTables() {
   // --- twist move table (2187 x 18) ---
@@ -292,6 +294,17 @@ export function buildTables() {
   cpD = bfs(cpMove, 10, 40320);
   epD = bfs(epMove, 10, 40320);
   slpD = bfs(slpMove, 10, 24);
+  // --- combined phase-1 pruning tables (exact distance in the product
+  // coordinate space, a much tighter lower bound than max of the parts) ---
+  sliceTwistD = new Uint8Array(495 * 2187);
+  bfsCombined(sliceTwistD, 2187, sliceMove, twistMove);
+  sliceFlipD = new Uint8Array(495 * 2048);
+  bfsCombined(sliceFlipD, 2048, sliceMove, flipMove);
+  // --- combined phase-2 pruning tables (corner/edge perm x slice perm) ---
+  cpSlpD = new Uint8Array(40320 * 24);
+  bfsCombined10(cpSlpD, 24, cpMove, slpMove);
+  epSlpD = new Uint8Array(40320 * 24);
+  bfsCombined10(epSlpD, 24, epMove, slpMove);
 }
 
 function bfs(moveTable, nMoves, nStates) {
@@ -306,6 +319,66 @@ function bfs(moveTable, nMoves, nStates) {
     const base = cur * nMoves;
     for (let m = 0; m < nMoves; m++) {
       const nxt = moveTable[base + m];
+      if (depth[nxt] === 255) { depth[nxt] = nd; queue[qt++] = nxt; }
+    }
+  }
+  return depth;
+}
+
+// BFS over a product coordinate space: state = a*nB + b, moves act on both
+// coordinates via their own move tables. The result is the exact distance
+// in the product space, hence a valid (and much tighter) lower bound on the
+// true distance. Unreachable product states keep depth 255.
+function bfsCombined(depth, nB, moveA, moveB) {
+  const n = depth.length;
+  depth.fill(255);
+  const queue = new Int32Array(n);
+  depth[0] = 0;
+  queue[0] = 0;
+  let qh = 0, qt = 1;
+  while (qh < qt) {
+    const cur = queue[qh++];
+    const a = (cur / nB) | 0, b = cur - a * nB;
+    const nd = depth[cur] + 1;
+    const baseA = a * 18, baseB = b * 18;
+    for (let m = 0; m < 18; m++) {
+      const nxt = moveA[baseA + m] * nB + moveB[baseB + m];
+      if (depth[nxt] === 255) { depth[nxt] = nd; queue[qt++] = nxt; }
+    }
+  }
+  return depth;
+}
+
+// Phase-1 lower bound from the combined tables (tighter than the max of
+// the three single-coordinate tables).
+function p1Bound(tw_, fl_, sl_) {
+  const d1 = sliceTwistD[sl_ * 2187 + tw_];
+  const d2 = sliceFlipD[sl_ * 2048 + fl_];
+  return d1 > d2 ? d1 : d2;
+}
+
+// Phase-2 lower bound from the combined tables.
+function p2Bound(cp_, ep_, sl_) {
+  const d1 = cpSlpD[cp_ * 24 + sl_];
+  const d2 = epSlpD[ep_ * 24 + sl_];
+  return d1 > d2 ? d1 : d2;
+}
+
+// BFS over a product coordinate space with 10 moves (phase-2 move set).
+function bfsCombined10(depth, nB, moveA, moveB) {
+  const n = depth.length;
+  depth.fill(255);
+  const queue = new Int32Array(n);
+  depth[0] = 0;
+  queue[0] = 0;
+  let qh = 0, qt = 1;
+  while (qh < qt) {
+    const cur = queue[qh++];
+    const a = (cur / nB) | 0, b = cur - a * nB;
+    const nd = depth[cur] + 1;
+    const baseA = a * 10, baseB = b * 10;
+    for (let m = 0; m < 10; m++) {
+      const nxt = moveA[baseA + m] * nB + moveB[baseB + m];
       if (depth[nxt] === 255) { depth[nxt] = nd; queue[qt++] = nxt; }
     }
   }
@@ -352,7 +425,7 @@ function dfs2(cp0, ep0, sl0, depth, maxDepth, prevFace) {
   if (cp0 === 0 && ep0 === 0 && sl0 === 0) { p2len = depth; return true; }
   const rem = maxDepth - depth;
   if (rem === 0) return false;
-  if (Math.max(cpD[cp0], epD[ep0], slpD[sl0]) > rem) return false;
+  if (p2Bound(cp0, ep0, sl0) > rem) return false;
   if (++nodes > nodeLimit) { aborted = true; return false; }
   if (nodes - p2StartNodes > P2_BUDGET) return false; // this state is too costly; move on
   for (let g = 0; g < 10; g++) {
@@ -376,7 +449,7 @@ let searchBestLen = Infinity;
 // be the short completion we want, and other G1 states deserve the budget).
 function solvePhase2(cp0, ep0, sl0, maxP2) {
   p2StartNodes = nodes;
-  const lb = Math.max(cpD[cp0], epD[ep0], slpD[sl0]);
+  const lb = p2Bound(cp0, ep0, sl0);
   for (let p2 = lb; p2 <= maxP2; p2++) {
     if (nodes - p2StartNodes > P2_BUDGET) return false;
     p2len = 0;
@@ -393,31 +466,31 @@ function solvePhase2(cp0, ep0, sl0, maxP2) {
 // it records the best total found and keeps enumerating G1 states, so the
 // short completions (not just the first one) are found. Returns true only
 // when the search must stop (node budget / G1 cap exhausted).
+// G1 states collected at the current phase-1 depth, for triage: the
+// phase-1 DFS only collects (cp, ep, slice, phase-2 bound, path); the
+// phase-2 search then runs on the most promising states first instead of
+// in raw enumeration order.
+let g1States = [];
+let collectFull = false; // collection cap hit: stop enumerating, but triage may still run
+
 function dfs1(depth, totalLimit, p1lim, prevFace) {
   if (depth === p1lim) {
     if (tw === 0 && fl === 0 && sl === 0) {
       g1Visits++;
-      if (g1Visits > G1_CAP) { aborted = true; return true; }
       replayPath1(depth);
       const c0 = cpIndex(rCp), e0 = epIndex(rEp), s0 = slpIndex(rEp);
-      dfs2Calls++;
-      // Only a completion strictly better than the best so far is worth any work.
-      const maxP2 = searchBestLen === Infinity ? totalLimit - depth : searchBestLen - 1 - depth;
-      if (maxP2 >= 0 && solvePhase2(c0, e0, s0, maxP2)) {
-        dfs2Wins++;
-        const total = depth + p2len;
-        if (total < searchBestLen) {
-          searchBestLen = total;
-          searchBest = [];
-          for (let i = 0; i < depth; i++) searchBest.push(path1[i]);
-          for (let i = 0; i < p2len; i++) searchBest.push(G1[path2[i]]);
-        }
+      const lb2 = p2Bound(c0, e0, s0);
+      // Only a completion strictly better than the best so far can help.
+      if (depth + lb2 < searchBestLen) {
+        const path = [];
+        for (let i = 0; i < depth; i++) path.push(path1[i]);
+        g1States.push({ cp: c0, ep: e0, sl: s0, lb: lb2, path });
+        if (g1States.length >= COLLECT_CAP) { collectFull = true; return true; }
       }
-      if (aborted) return true;
     }
     return false;
   }
-  if (Math.max(twistD[tw], flipD[fl], sliceD[sl]) > p1lim - depth) return false;
+  if (p1Bound(tw, fl, sl) > p1lim - depth) return false;
   if (++nodes > nodeLimit) { aborted = true; return true; }
   for (let m = 0; m < 18; m++) {
     const f = (m / 3) | 0;
@@ -439,11 +512,12 @@ function dfs1(depth, totalLimit, p1lim, prevFace) {
 
 // Budgets (node counts only — never wall clock, for determinism).
 const FIRST_T = 21;               // generous total limit while no solution exists yet
-const CUBE_BUDGET = 1500000;      // node budget per cube for the whole p1 iteration
-const P1_BUDGET = 250000;         // node budget per phase-1 depth
-const G1_CAP = 100;               // G1 states tried per phase-1 depth
-const DESPERATE_T = 24, DESPERATE_BUDGET = 20000000;
-const GLOBAL_NODE_BUDGET = 30000000;
+const CUBE_BUDGET = 12000000;     // node budget per cube for the whole p1 iteration
+const P1_BUDGET = 5000000;        // node budget per phase-1 depth
+const COLLECT_CAP = 20000;        // G1 states collected per phase-1 depth
+const TRY_CAP = 20000;            // G1 states phase-2 tried per phase-1 depth (all collected; lb skip filters)
+const DESPERATE_T = 24, DESPERATE_BUDGET = 5000000;
+const GLOBAL_NODE_BUDGET = 40000000; // worst-case wall bound (~29 s at current node rate)
 
 // Solve one cube. Returns a move list, or null when nothing was found.
 export function solveCube(cube) {
@@ -462,9 +536,32 @@ export function solveCube(cube) {
     nodes = 0; nodeLimit = budget; aborted = false; p2len = 0; foundDepth = 0;
     g1Visits = 0; dfs2Calls = 0; dfs2Wins = 0;
     searchBest = null; searchBestLen = Infinity;
+    g1States = [];
+    collectFull = false;
     dfs1(0, totalLimit, p1cap, -1);
+    // Triage: try the most promising G1 states first (lowest phase-2 bound).
+    g1States.sort((a, b) => (a.lb - b.lb) || (a.cp - b.cp) || (a.ep - b.ep) || (a.sl - b.sl));
+    const tries = Math.min(g1States.length, TRY_CAP);
+    for (let i = 0; i < tries; i++) {
+      if (aborted) break;
+      const st = g1States[i];
+      const maxP2 = searchBestLen === Infinity ? totalLimit - p1cap : searchBestLen - 1 - p1cap;
+      if (maxP2 < st.lb) continue;
+      dfs2Calls++;
+      for (let j = 0; j < p1cap; j++) path1[j] = st.path[j];
+      if (solvePhase2(st.cp, st.ep, st.sl, maxP2)) {
+        dfs2Wins++;
+        const total = p1cap + p2len;
+        if (total < searchBestLen) {
+          searchBestLen = total;
+          searchBest = [];
+          for (let j = 0; j < p1cap; j++) searchBest.push(path1[j]);
+          for (let j = 0; j < p2len; j++) searchBest.push(G1[path2[j]]);
+        }
+      }
+    }
     totalNodes += nodes;
-    if (DEBUG) console.error(`  trySearch T=${totalLimit} p1cap=${p1cap} budget=${budget} aborted=${aborted} nodes=${nodes} g1=${g1Visits} dfs2calls=${dfs2Calls} dfs2wins=${dfs2Wins} len=${searchBest ? searchBest.length : '-'}`);
+    if (DEBUG) console.error(`  trySearch T=${totalLimit} p1cap=${p1cap} budget=${budget} aborted=${aborted} nodes=${nodes} g1=${g1Visits} collected=${g1States.length} tried=${tries} dfs2calls=${dfs2Calls} dfs2wins=${dfs2Wins} len=${searchBest ? searchBest.length : '-'}`);
     return searchBest;
   };
 
@@ -472,10 +569,10 @@ export function solveCube(cube) {
   // IDA* that reaches G1 quickly at each depth instead of wandering a loose
   // depth-12 tree. At each depth the G1 states are enumerated and the best
   // total kept, so the best only improves as depths are visited.
-  const p1lb = Math.max(twistD[initTw], flipD[initFl], sliceD[initSl]);
+  const p1lb = p1Bound(initTw, initFl, initSl);
   const startNodes = totalNodes;
   let best = null;
-  for (let p1 = p1lb; p1 <= 11; p1++) {
+  for (let p1 = p1lb; p1 <= 13; p1++) {
     if (totalNodes - startNodes >= CUBE_BUDGET) break;
     if (totalNodes > GLOBAL_NODE_BUDGET) break;
     const T = best ? best.length - 1 : FIRST_T;
@@ -483,11 +580,12 @@ export function solveCube(cube) {
     const remaining = Math.min(P1_BUDGET, CUBE_BUDGET - (totalNodes - startNodes));
     const s = trySearch(T, p1, remaining);
     if (s && (!best || s.length < best.length)) best = s;
-    if (best && best.length <= 20) break; // good enough; do not burn budget chasing 19
+    if (best && best.length <= 18) break; // good enough; do not burn budget chasing 17
   }
   if (!best) {
     // Desperate fallback (should not happen): generous limits, big budget.
     for (let p1 = p1lb; p1 <= 12 && !best; p1++) {
+      if (totalNodes > GLOBAL_NODE_BUDGET) break;
       best = trySearch(DESPERATE_T, p1, DESPERATE_BUDGET);
     }
   }
