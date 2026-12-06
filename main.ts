@@ -491,7 +491,30 @@ export function solveCube(cube) {
       best = trySearch(DESPERATE_T, p1, DESPERATE_BUDGET);
     }
   }
-  return best;
+  return best ? compressMoves(best) : null;
+}
+
+// Merge consecutive moves on the same face (quarter-turns add mod 4, so
+// R then R2 is one R', and R then R' cancels). Only ever shortens the
+// sequence; the result is still verified by replay before it is used.
+// Move m = face*3 + pow, pow 0 = CW (+1), 1 = half (+2), 2 = CCW (+3).
+export function compressMoves(moves) {
+  const out = [];
+  for (const m of moves) {
+    const f = (m / 3) | 0;
+    if (out.length && ((out[out.length - 1] / 3) | 0) === f) {
+      const prev = out.pop();
+      const sum = ((prev % 3) + 1) + ((m % 3) + 1); // quarter-turns, 1..3 each
+      const r = sum % 4;
+      if (r === 1) out.push(f * 3 + 0);
+      else if (r === 2) out.push(f * 3 + 1);
+      else if (r === 3) out.push(f * 3 + 2);
+      // r === 0: the two moves cancel entirely
+    } else {
+      out.push(m);
+    }
+  }
+  return out;
 }
 
 // Verify a move list really solves the cube (replay from the facelets).
