@@ -414,6 +414,7 @@ let totalNodes = 0;
 
 // Replay the first `depth` moves of path1 on the initial cube (corners/edges).
 const rCp = new Array(8), rEp = new Array(12);
+const rTcp = new Array(8), rTep = new Array(12);
 function replayPath1(depth) {
   for (let i = 0; i < 8; i++) rCp[i] = initCp[i];
   for (let i = 0; i < 12; i++) rEp[i] = initEp[i];
@@ -421,10 +422,10 @@ function replayPath1(depth) {
     const mv = BASIC[(path1[i] / 3) | 0];
     const times = (path1[i] % 3) + 1;
     for (let k = 0; k < times; k++) {
-      const tcp = rCp.slice();
-      for (let to = 0; to < 8; to++) rCp[to] = tcp[mv.cp[to]];
-      const tep = rEp.slice();
-      for (let to = 0; to < 12; to++) rEp[to] = tep[mv.ep[to]];
+      for (let to = 0; to < 8; to++) rTcp[to] = rCp[to];
+      for (let to = 0; to < 8; to++) rCp[to] = rTcp[mv.cp[to]];
+      for (let to = 0; to < 12; to++) rTep[to] = rEp[to];
+      for (let to = 0; to < 12; to++) rEp[to] = rTep[mv.ep[to]];
     }
   }
 }
@@ -507,32 +508,37 @@ function dfs1(depth, totalLimit, p1lim, prevFace) {
   }
   if (p1Bound(tw, fl, sl) > p1lim - depth) return false;
   if (++nodes > enumLimit) { enumStopped = true; return true; }
+  const rem1 = p1lim - depth - 1; // remaining depth after one more move
   for (let m = 0; m < 18; m++) {
     const f = (m / 3) | 0;
     if (f === prevFace) continue;
     if (OPP[f] === prevFace && f < prevFace) continue;
+    // Save the coordinates (cheaper than re-applying the inverse move).
+    const otw = tw, ofl = fl, osl = sl;
     tw = twistMove[tw * 18 + m];
     fl = flipMove[fl * 18 + m];
     sl = sliceMove[sl * 18 + m];
-    path1[depth] = m;
-    if (dfs1(depth + 1, totalLimit, p1lim, f)) return true;
-    if (aborted) return true;
-    const im = INV[m];
-    tw = twistMove[tw * 18 + im];
-    fl = flipMove[fl * 18 + im];
-    sl = sliceMove[sl * 18 + im];
+    // Prune in the parent: a child that cannot reach G1 in the remaining
+    // depth (bound > rem1) needs no recursive call at all. At rem1 == 0
+    // this keeps only G1 states (bound 0), which is exactly the leaf test.
+    if (p1Bound(tw, fl, sl) <= rem1) {
+      path1[depth] = m;
+      if (dfs1(depth + 1, totalLimit, p1lim, f)) return true;
+      if (aborted) return true;
+    }
+    tw = otw; fl = ofl; sl = osl;
   }
   return false;
 }
 
 // Budgets (node counts only — never wall clock, for determinism).
 const FIRST_T = 21;               // generous total limit while no solution exists yet
-const CUBE_BUDGET = 4000000;      // node budget per cube for the whole p1 iteration
-const P1_BUDGET = 4000000;        // node budget per phase-1 depth
+const CUBE_BUDGET = 4500000;      // node budget per cube for the whole p1 iteration
+const P1_BUDGET = 4500000;        // node budget per phase-1 depth
 const COLLECT_CAP = 100000;       // G1 states collected per phase-1 depth
 const TRY_CAP = 100000;           // G1 states phase-2 tried per phase-1 depth (all collected; lb skip filters)
 const DESPERATE_T = 24, DESPERATE_BUDGET = 5000000;
-const GLOBAL_NODE_BUDGET = 40000000; // worst-case wall bound (~35 s at current node rate)
+const GLOBAL_NODE_BUDGET = 34000000; // worst-case wall bound (~35 s at current node rate)
 
 // Solve one cube. Returns a move list, or null when nothing was found.
 export function solveCube(cube) {
@@ -549,7 +555,7 @@ export function solveCube(cube) {
   const trySearch = (totalLimit, p1cap, budget) => {
     tw = initTw; fl = initFl; sl = initSl;
     nodes = 0; nodeLimit = budget; aborted = false; p2len = 0; foundDepth = 0;
-    enumLimit = (budget * 0.7) | 0; enumStopped = false;
+    enumLimit = (budget * 0.85) | 0; enumStopped = false;
     g1Visits = 0; dfs2Calls = 0; dfs2Wins = 0;
     searchBest = null; searchBestLen = Infinity;
     g1States = [];
