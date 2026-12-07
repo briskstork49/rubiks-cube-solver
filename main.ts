@@ -3,13 +3,19 @@
 // A from-scratch implementation of Kociemba's two-phase algorithm.
 //   Phase 1: reach the subgroup G1 = <U, D, R2, L2, F2, B2> (all corners and
 //   edges oriented, UD-slice edges in the slice), guided by exact pruning
-//   tables for corner twist (2187), edge flip (2048) and slice position (495).
+//   tables for corner twist (2187), edge flip (2048) and slice position (495),
+//   combined pairwise (slice x twist, slice x flip, twist x flip) for a
+//   tighter phase-1 lower bound.
 //   Phase 2: solve inside G1, guided by exact pruning tables for corner
-//   permutation (40320), UD-edge permutation (40320) and slice permutation (24).
+//   permutation (40320), UD-edge permutation (40320) and slice permutation (24),
+//   combined pairwise (corner x slice, edge x slice).
 // All tables are generated at startup by BFS from the solved state, so the
 // repository ships no lookup data. The search is a deterministic IDA* over
 // total solution length, budgeted by node count only (never by wall clock),
-// so two runs produce byte-identical output.
+// so two runs produce byte-identical output. Phase-1 enumeration stops
+// early enough to leave node budget for the phase-2 triage of the G1
+// states it collected; without that reserve the collected states would
+// be discarded untried when the enumeration hit its budget.
 //
 // Cube model: Kociemba facelet order U R F D L B; corners
 // URF UFL ULB UBR DFR DLF DBL DRB (0..7); edges
@@ -150,7 +156,7 @@ export function slpIndex(ep) { return permToIndex([ep[8] - 8, ep[9] - 8, ep[10] 
 // ---------------------------------------------------------------- tables
 export let twistMove, flipMove, sliceMove, cpMove, epMove, slpMove;
 export let twistD, flipD, sliceD, cpD, epD, slpD;
-export let sliceTwistD, sliceFlipD;
+export let sliceTwistD, sliceFlipD, twistFlipD;
 export let cpSlpD, epSlpD;
 
 export function buildTables() {
@@ -300,6 +306,11 @@ export function buildTables() {
   bfsCombined(sliceTwistD, 2187, sliceMove, twistMove);
   sliceFlipD = new Uint8Array(495 * 2048);
   bfsCombined(sliceFlipD, 2048, sliceMove, flipMove);
+  // --- twist x flip (the third pair table: exact distance in the
+  // twist/flip product space; maxing it with the two slice tables
+  // tightens the phase-1 lower bound wherever twist and flip interact) ---
+  twistFlipD = new Uint8Array(2187 * 2048);
+  bfsCombined(twistFlipD, 2048, twistMove, flipMove);
   // --- combined phase-2 pruning tables (corner/edge perm x slice perm) ---
   cpSlpD = new Uint8Array(40320 * 24);
   bfsCombined10(cpSlpD, 24, cpMove, slpMove);
@@ -354,7 +365,8 @@ function bfsCombined(depth, nB, moveA, moveB) {
 function p1Bound(tw_, fl_, sl_) {
   const d1 = sliceTwistD[sl_ * 2187 + tw_];
   const d2 = sliceFlipD[sl_ * 2048 + fl_];
-  return d1 > d2 ? d1 : d2;
+  const d3 = twistFlipD[tw_ * 2048 + fl_];
+  return d1 > d2 ? (d1 > d3 ? d1 : d3) : (d2 > d3 ? d2 : d3);
 }
 
 // Phase-2 lower bound from the combined tables.
@@ -394,6 +406,9 @@ let path1, path2;               // move buffers (numbers)
 let p2len = 0;                  // length of the phase-2 solution found
 let foundDepth = 0;             // phase-1 depth of the successful path
 let nodes = 0, nodeLimit = 0, aborted = false;
+let enumLimit = 0, enumStopped = false; // soft stop for phase-1 enumeration:
+// the enumeration must leave node budget for the phase-2 triage of the
+// states it collected, or the collected states are discarded untried.
 let g1Visits = 0, dfs2Calls = 0, dfs2Wins = 0;
 let totalNodes = 0;
 
@@ -491,7 +506,7 @@ function dfs1(depth, totalLimit, p1lim, prevFace) {
     return false;
   }
   if (p1Bound(tw, fl, sl) > p1lim - depth) return false;
-  if (++nodes > nodeLimit) { aborted = true; return true; }
+  if (++nodes > enumLimit) { enumStopped = true; return true; }
   for (let m = 0; m < 18; m++) {
     const f = (m / 3) | 0;
     if (f === prevFace) continue;
@@ -512,12 +527,12 @@ function dfs1(depth, totalLimit, p1lim, prevFace) {
 
 // Budgets (node counts only — never wall clock, for determinism).
 const FIRST_T = 21;               // generous total limit while no solution exists yet
-const CUBE_BUDGET = 12000000;     // node budget per cube for the whole p1 iteration
-const P1_BUDGET = 5000000;        // node budget per phase-1 depth
-const COLLECT_CAP = 20000;        // G1 states collected per phase-1 depth
-const TRY_CAP = 20000;            // G1 states phase-2 tried per phase-1 depth (all collected; lb skip filters)
+const CUBE_BUDGET = 4000000;      // node budget per cube for the whole p1 iteration
+const P1_BUDGET = 4000000;        // node budget per phase-1 depth
+const COLLECT_CAP = 100000;       // G1 states collected per phase-1 depth
+const TRY_CAP = 100000;           // G1 states phase-2 tried per phase-1 depth (all collected; lb skip filters)
 const DESPERATE_T = 24, DESPERATE_BUDGET = 5000000;
-const GLOBAL_NODE_BUDGET = 40000000; // worst-case wall bound (~29 s at current node rate)
+const GLOBAL_NODE_BUDGET = 40000000; // worst-case wall bound (~35 s at current node rate)
 
 // Solve one cube. Returns a move list, or null when nothing was found.
 export function solveCube(cube) {
@@ -534,6 +549,7 @@ export function solveCube(cube) {
   const trySearch = (totalLimit, p1cap, budget) => {
     tw = initTw; fl = initFl; sl = initSl;
     nodes = 0; nodeLimit = budget; aborted = false; p2len = 0; foundDepth = 0;
+    enumLimit = (budget * 0.7) | 0; enumStopped = false;
     g1Visits = 0; dfs2Calls = 0; dfs2Wins = 0;
     searchBest = null; searchBestLen = Infinity;
     g1States = [];
@@ -580,7 +596,7 @@ export function solveCube(cube) {
     const remaining = Math.min(P1_BUDGET, CUBE_BUDGET - (totalNodes - startNodes));
     const s = trySearch(T, p1, remaining);
     if (s && (!best || s.length < best.length)) best = s;
-    if (best && best.length <= 18) break; // good enough; do not burn budget chasing 17
+    if (best && best.length <= 15) break; // near par already; do not burn budget chasing 14
   }
   if (!best) {
     // Desperate fallback (should not happen): generous limits, big budget.
